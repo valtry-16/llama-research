@@ -1,17 +1,28 @@
 from fastapi import FastAPI
 from pydantic import BaseModel
-from bs4 import BeautifulSoup
 import requests
 import trafilatura
 from ddgs import DDGS
 import uvicorn
+import numpy as np
+
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
 
 # --------------------------------------------------
 # APP
 # --------------------------------------------------
 
 app = FastAPI(
-    title="Llama AI Deep Research Backend"
+    title="Llama AI Advanced Research Backend"
+)
+
+# --------------------------------------------------
+# EMBEDDING MODEL
+# --------------------------------------------------
+
+embedding_model = SentenceTransformer(
+    "all-MiniLM-L6-v2"
 )
 
 # --------------------------------------------------
@@ -26,14 +37,20 @@ class ResearchRequest(BaseModel):
 # --------------------------------------------------
 
 MAX_RESULTS = 3
-MAX_CONTENT_CHARS = 4000
 REQUEST_TIMEOUT = 10
+
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 120
+
+TOP_RELEVANT_CHUNKS = 5
+
+MAX_FINAL_CONTEXT_CHARS = 8000
 
 # --------------------------------------------------
 # CLEAN TEXT
 # --------------------------------------------------
 
-def clean_text(text: str) -> str:
+def clean_text(text: str):
 
     if not text:
         return ""
@@ -44,10 +61,40 @@ def clean_text(text: str) -> str:
     return text.strip()
 
 # --------------------------------------------------
-# EXTRACT WEBPAGE CONTENT
+# CHUNKING
 # --------------------------------------------------
 
-def extract_content(url: str) -> str:
+def chunk_text(
+    text,
+    chunk_size=CHUNK_SIZE,
+    overlap=CHUNK_OVERLAP
+):
+
+    words = text.split()
+
+    chunks = []
+
+    start = 0
+
+    while start < len(words):
+
+        end = start + chunk_size
+
+        chunk = words[start:end]
+
+        chunks.append(
+            " ".join(chunk)
+        )
+
+        start += chunk_size - overlap
+
+    return chunks
+
+# --------------------------------------------------
+# EXTRACT CONTENT
+# --------------------------------------------------
+
+def extract_content(url):
 
     try:
 
@@ -55,19 +102,15 @@ def extract_content(url: str) -> str:
             url,
             timeout=REQUEST_TIMEOUT,
             headers={
-                "User-Agent": (
-                    "Mozilla/5.0"
-                )
+                "User-Agent": "Mozilla/5.0"
             }
         )
 
         if response.status_code != 200:
             return ""
 
-        downloaded = response.text
-
         extracted = trafilatura.extract(
-            downloaded,
+            response.text,
             include_links=False,
             include_images=False,
             favor_precision=True
@@ -76,20 +119,90 @@ def extract_content(url: str) -> str:
         if not extracted:
             return ""
 
-        extracted = clean_text(extracted)
-
-        return extracted[:MAX_CONTENT_CHARS]
+        return clean_text(extracted)
 
     except Exception:
         return ""
 
 # --------------------------------------------------
-# SEARCH + RESEARCH
+# SEMANTIC RANKING
 # --------------------------------------------------
 
-def perform_research(query: str):
+def rank_chunks(query, chunks):
 
-    research_results = []
+    if not chunks:
+        return []
+
+    try:
+
+        query_embedding = embedding_model.encode(
+            [query]
+        )
+
+        chunk_embeddings = embedding_model.encode(
+            chunks
+        )
+
+        similarities = cosine_similarity(
+            query_embedding,
+            chunk_embeddings
+        )[0]
+
+        ranked = sorted(
+            zip(chunks, similarities),
+            key=lambda x: x[1],
+            reverse=True
+        )
+
+        top_chunks = ranked[:TOP_RELEVANT_CHUNKS]
+
+        return [
+            chunk for chunk, score in top_chunks
+        ]
+
+    except Exception:
+        return chunks[:TOP_RELEVANT_CHUNKS]
+
+# --------------------------------------------------
+# COMPRESS TEXT
+# --------------------------------------------------
+
+def compress_chunks(chunks):
+
+    compressed = []
+
+    total_chars = 0
+
+    for chunk in chunks:
+
+        chunk = chunk.strip()
+
+        if not chunk:
+            continue
+
+        remaining = (
+            MAX_FINAL_CONTEXT_CHARS
+            - total_chars
+        )
+
+        if remaining <= 0:
+            break
+
+        chunk = chunk[:remaining]
+
+        compressed.append(chunk)
+
+        total_chars += len(chunk)
+
+    return "\n\n".join(compressed)
+
+# --------------------------------------------------
+# RESEARCH PIPELINE
+# --------------------------------------------------
+
+def perform_research(query):
+
+    final_results = []
 
     try:
 
@@ -124,16 +237,31 @@ def perform_research(query: str):
                 if not content:
                     continue
 
-                research_results.append({
+                chunks = chunk_text(content)
+
+                ranked_chunks = rank_chunks(
+                    query,
+                    chunks
+                )
+
+                compressed_content = compress_chunks(
+                    ranked_chunks
+                )
+
+                if not compressed_content:
+                    continue
+
+                final_results.append({
                     "title": title,
                     "url": url,
-                    "content": content
+                    "snippet": snippet,
+                    "content": compressed_content
                 })
 
             except Exception:
                 continue
 
-        return research_results
+        return final_results
 
     except Exception:
         return []
